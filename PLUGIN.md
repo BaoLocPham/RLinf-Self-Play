@@ -1,9 +1,5 @@
 # Use this repository as a VLA-training plugin
 
-Two known recovery issues are deferred in
-[plugins/smolvla/TODO.md](plugins/smolvla/TODO.md). Review them before relying on
-CLI resume for research runs.
-
 Your future self-play project calls this repository as an external training
 dependency. SmolVLA is the first supported backend. The self-play project owns
 task generation, curriculum, proposer/solver objectives and scheduling; this

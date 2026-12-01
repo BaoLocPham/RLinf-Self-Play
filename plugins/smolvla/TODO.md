@@ -1,25 +1,21 @@
-# Deferred recovery fixes
+# Recovery fixes
 
-These two issues were found during review on 1 December 2026. The user requested
-committing the current implementation and leaving the fixes for Codex on another
-machine. Neither fix has been implemented.
+These two issues were found during review on 1 December 2026. Both fixes now
+have CPU regression coverage. The CLI recovery policy is in [README.md](README.md).
 
 Keep the plugin independently installable. Self-play remains in the calling
 project, and documentation should remain English-only.
 
 ## 1. Bind resumed checkpoints to the experiment
 
-- [ ] Persist experiment identity with every training checkpoint and validate it
+- [x] Persist experiment identity with every CLI training checkpoint and validate it
   before accepting a CLI resume.
 
 Affected code: `src/smolvla_backend/cli.py`, `checkpoint.py`, and `training.py`.
 Both the SFT and GRPO commands are affected.
 
-The CLI builds `protocol.json` from the requested initialization, processors,
-dataset or task list, then restores `--resume` independently. SFT currently checks
-only the total-step schedule after restoring; GRPO checks its optimizer/SDE
-settings and budget boundary. Neither verifies that the resumed checkpoint
-belongs to the declared experiment.
+The original CLI built `protocol.json` from the requested initialization,
+processors, dataset or task list and restored `--resume` independently.
 
 Confirmed reproduction: the SFT CLI accepted a full-data training checkpoint
 while `--checkpoint` named the one-shot initialization. It exited successfully
@@ -38,7 +34,7 @@ Acceptance checks:
 
 ## 2. Reconcile journals with the restored checkpoint
 
-- [ ] Recover GRPO episode and metric journals at the checkpoint boundary,
+- [x] Recover GRPO episode and metric journals at the checkpoint boundary,
   retaining evidence of excluded attempts without duplicate active records.
 
 Affected code: `src/smolvla_backend/cli.py`, particularly the append to
@@ -71,7 +67,7 @@ interfaces in `src/smolvla_backend/`. The repository-level task tracker is
 python -m pytest plugins/smolvla/tests -q
 ```
 
-Current results: 19 CPU tests pass. Earlier L40S checks covered actual SFT/GRPO
+The original CPU suite had 19 tests. Earlier L40S checks covered actual SFT/GRPO
 updates, reference/optimizer/RNG recovery and 40 LIBERO episodes, with 35
 successes. All 40 outcomes and episode lengths matched the existing baseline.
 Those checks do not cover the two issues above. The full 2,000-episode benchmark

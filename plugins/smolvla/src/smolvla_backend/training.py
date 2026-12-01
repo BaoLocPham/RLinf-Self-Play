@@ -229,8 +229,10 @@ class GRPOTrainer:
             "zero_learning_signal": 0.0,
         }
 
-    def save(self, path: str | Path) -> None:
-        """Atomically save policy, original reference, optimizer, counters and RNGs."""
+    def save(
+        self, path: str | Path, *, experiment: dict[str, Any] | None = None
+    ) -> None:
+        """Save policy, reference, optimizer, counters, RNGs and optional experiment metadata."""
         reference = {
             key: value.cpu()
             for key, value in self.reference.state_dict().items()
@@ -249,6 +251,7 @@ class GRPOTrainer:
                 "groups": self.groups,
                 "rng": rng_state(),
             },
+            experiment=experiment,
         )
 
     @classmethod
@@ -324,8 +327,14 @@ class SFTTrainer:
             "steps": float(self.steps),
         }
 
-    def save(self, path: str | Path, *, data_loader: Any = None) -> None:
-        """Save optimizer, scheduler, RNGs, and an optional StatefulDataLoader."""
+    def save(
+        self,
+        path: str | Path,
+        *,
+        data_loader: Any = None,
+        experiment: dict[str, Any] | None = None,
+    ) -> None:
+        """Save optimizer, scheduler, RNGs, and optional data order and experiment metadata."""
         save_training_state(
             self.backend,
             path,
@@ -340,6 +349,7 @@ class SFTTrainer:
                 else None,
                 "rng": rng_state(),
             },
+            experiment=experiment,
         )
 
     @classmethod

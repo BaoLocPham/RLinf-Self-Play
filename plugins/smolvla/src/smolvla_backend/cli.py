@@ -27,26 +27,13 @@ import numpy as np
 import torch
 
 from .backend import SmolVLABackend
-from .checkpoint import processor_digest
-from .data import DATASET_REVISION, make_sft_loader
+from .checkpoint import processor_digest, verify_experiment, write_json
+from .data import DATASET_REVISION, dataset_digest, make_sft_loader
+from .journal import check_output_protocol, training_output
 from .libero import HORIZONS, LiberoRuntime, LiberoTask, load_tasks
 from .training import GRPOConfig, GRPOTrainer, SFTTrainer
 
 logger = logging.getLogger(__name__)
-
-
-def _atomic_json(path: Path, value: dict) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2))
-    temporary.replace(path)
-
-
-def _check_protocol(output: Path, protocol: dict) -> None:
-    output.mkdir(parents=True, exist_ok=True)
-    path = output / "protocol.json"
-    if path.exists() and json.loads(path.read_text()) != protocol:
-        raise ValueError("Output directory contains a different experiment protocol.")
-    _atomic_json(path, protocol)
 
 
 def _checkpoint_digest(path: str) -> str:
@@ -71,7 +58,7 @@ def _evaluate_partition(
                 record = json.loads(path.read_text())
             else:
                 record = runtime.evaluate(backend, task).record()
-                _atomic_json(path, record)
+                write_json(path, record)
                 logger.info(
                     "%s/%d/%d: success=%s",
                     task.suite,
@@ -92,19 +79,19 @@ def evaluate(args: argparse.Namespace) -> None:
         for state in range(args.episodes_per_task)
     ]
     output = Path(args.output)
-    _check_protocol(
-        output,
-        {
-            "kind": "ode-evaluation",
-            "checkpoint_sha256": _checkpoint_digest(args.checkpoint),
-            "processors_sha256": processor_digest(args.checkpoint),
-            "horizons": HORIZONS,
-            "tasks": [asdict(task) for task in tasks],
-            "settling_steps": 10,
-            "action_steps": 10,
-            "flow_steps": 10,
-        },
-    )
+    protocol = {
+        "kind": "ode-evaluation",
+        "checkpoint_sha256": _checkpoint_digest(args.checkpoint),
+        "processors_sha256": processor_digest(args.checkpoint),
+        "horizons": HORIZONS,
+        "tasks": [asdict(task) for task in tasks],
+        "settling_steps": 10,
+        "action_steps": 10,
+        "flow_steps": 10,
+    }
+    check_output_protocol(output, protocol)
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "protocol.json", protocol)
     (output / "episodes").mkdir(exist_ok=True)
     partitions = [tasks[index :: args.workers] for index in range(args.workers)]
     if args.workers == 1:
@@ -135,40 +122,51 @@ def evaluate(args: argparse.Namespace) -> None:
         "success_rate": sum(record["success"] for record in records) / len(records),
         "suites": suites,
     }
-    _atomic_json(output / "summary.json", summary)
+    write_json(output / "summary.json", summary)
     logger.info("Evaluation complete: %s", summary)
 
 
 def sft(args: argparse.Namespace) -> None:
     """Run ordinary demonstration training with periodic recoverable checkpoints."""
+    selected = None
+    if args.episodes:
+        selected = json.loads(Path(args.episodes).read_text())
+        if not isinstance(selected, list) or any(
+            type(index) is not int or index < 0 for index in selected
+        ):
+            raise ValueError(
+                "--episodes must contain a JSON list of nonnegative integers."
+            )
+    output = Path(args.output)
+    dataset_root = Path(args.dataset).resolve()
+    protocol = {
+        "kind": "sft",
+        "initial_checkpoint_sha256": _checkpoint_digest(args.checkpoint),
+        "processors_sha256": processor_digest(args.checkpoint),
+        "dataset_root": str(dataset_root),
+        "dataset_revision": DATASET_REVISION,
+        "dataset_snapshot_sha256": dataset_digest(dataset_root),
+        "episodes": selected,
+        "batch_size": args.batch_size,
+        "num_workers": args.num_workers,
+        "total_steps": args.steps,
+        "initialization": args.initialization,
+        "seed": args.seed,
+    }
+    resume = verify_experiment(args.resume, protocol) if args.resume else None
+    check_output_protocol(output, protocol)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    selected = json.loads(Path(args.episodes).read_text()) if args.episodes else None
-    if selected is not None and not isinstance(selected, list):
-        raise ValueError("--episodes must contain a JSON list of episode indices.")
     loader = make_sft_loader(
-        args.dataset,
+        dataset_root,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         episodes=selected,
         seed=args.seed,
     )
-    output = Path(args.output)
-    _check_protocol(
-        output,
-        {
-            "kind": "sft",
-            "initial_checkpoint_sha256": _checkpoint_digest(args.checkpoint),
-            "processors_sha256": processor_digest(args.checkpoint),
-            "dataset_root": str(Path(args.dataset).resolve()),
-            "dataset_revision": DATASET_REVISION,
-            "episodes": selected,
-            "batch_size": args.batch_size,
-            "total_steps": args.steps,
-            "initialization": args.initialization,
-            "seed": args.seed,
-        },
-    )
+    if resume is None:
+        # LeRobot may stage missing shards when opening a new dataset.
+        protocol["dataset_snapshot_sha256"] = dataset_digest(dataset_root)
     trainer = (
         SFTTrainer.restore(args.resume, args.device, data_loader=loader)
         if args.resume
@@ -181,35 +179,32 @@ def sft(args: argparse.Namespace) -> None:
     )
     if trainer.total_steps != args.steps:
         raise ValueError("SFT resume must retain the original total-step schedule.")
-    iterator = iter(loader)
-    while trainer.steps < args.steps:
-        try:
-            batch = next(iterator)
-        except StopIteration:
-            iterator = iter(loader)
-            batch = next(iterator)
-        metrics = trainer.step(batch)
-        with (output / "metrics.jsonl").open("a") as handle:
-            handle.write(json.dumps(metrics) + "\n")
-        logger.info("SFT %s", metrics)
-        if trainer.steps % args.save_every == 0 or trainer.steps == args.steps:
-            trainer.save(output / f"step_{trainer.steps:06d}", data_loader=loader)
+    if resume is not None and resume["position"] != trainer.steps:
+        raise ValueError("SFT journal position differs from the checkpoint step count.")
+    with training_output(output, protocol, resume) as journal:
+        if trainer.steps == args.steps:
+            return
+        iterator = iter(loader)
+        while trainer.steps < args.steps:
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                iterator = iter(loader)
+                batch = next(iterator)
+            metrics = trainer.step(batch)
+            journal.append("metrics", metrics)
+            logger.info("SFT %s", metrics)
+            if trainer.steps % args.save_every == 0 or trainer.steps == args.steps:
+                trainer.save(
+                    output / f"step_{trainer.steps:06d}",
+                    data_loader=loader,
+                    experiment=journal.checkpoint_experiment(trainer.steps),
+                )
 
 
 def grpo(args: argparse.Namespace) -> None:
     """Train on caller-selected fixed tasks; no task generator is implemented."""
     config = GRPOConfig(lr=args.lr, eta=args.eta)
-    trainer = (
-        GRPOTrainer.restore(args.resume, args.device)
-        if args.resume
-        else GRPOTrainer(
-            SmolVLABackend.load(args.checkpoint, args.device, eta=config.eta), config
-        )
-    )
-    if trainer.config != config:
-        raise ValueError(
-            "GRPO resume must retain its original optimizer and SDE settings."
-        )
     tasks = (
         load_tasks(args.tasks)
         if args.tasks
@@ -227,60 +222,83 @@ def grpo(args: argparse.Namespace) -> None:
         ]
     )
     output = Path(args.output)
-    _check_protocol(
-        output,
-        {
-            "kind": "grpo",
-            "initial_checkpoint_sha256": _checkpoint_digest(args.checkpoint),
-            "processors_sha256": processor_digest(args.checkpoint),
-            "tasks": [asdict(task) for task in tasks],
-            "config": asdict(config),
-            "group_size": args.group_size,
-            "groups_per_update": args.groups_per_update,
-            "seed": args.seed,
-            "groups": args.groups,
-        },
+    protocol = {
+        "kind": "grpo",
+        "initial_checkpoint_sha256": _checkpoint_digest(args.checkpoint),
+        "processors_sha256": processor_digest(args.checkpoint),
+        "tasks": [asdict(task) for task in tasks],
+        "config": asdict(config),
+        "group_size": args.group_size,
+        "groups_per_update": args.groups_per_update,
+        "seed": args.seed,
+        "groups": args.groups,
+    }
+    resume = verify_experiment(args.resume, protocol) if args.resume else None
+    check_output_protocol(output, protocol)
+    trainer = (
+        GRPOTrainer.restore(args.resume, args.device)
+        if args.resume
+        else GRPOTrainer(
+            SmolVLABackend.load(args.checkpoint, args.device, eta=config.eta), config
+        )
     )
+    if trainer.config != config:
+        raise ValueError(
+            "GRPO resume must retain its original optimizer and SDE settings."
+        )
     if trainer.groups > args.groups or trainer.groups % args.groups_per_update:
         raise ValueError(
             "Resume must start at a complete update boundary within the group budget."
         )
-    with LiberoRuntime() as runtime:
-        while trainer.groups < args.groups:
-            count = min(args.groups_per_update, args.groups - trainer.groups)
-            groups = []
-            for offset in range(count):
-                index = trainer.groups + offset
-                task = tasks[index % len(tasks)]
-                # Repeated tasks receive independent samples on later passes.
-                task = LiberoTask(
-                    **{
-                        **asdict(task),
-                        "policy_seed": task.policy_seed
-                        + (index // len(tasks)) * args.group_size,
-                    }
-                )
-                group = runtime.collect_group(trainer.backend, task, args.group_size)
-                groups.append(group)
-                with (output / "episodes.jsonl").open("a") as handle:
-                    handle.write(
-                        json.dumps(
-                            {
-                                "group": index,
-                                "scene_sha256": group.scene_sha256,
-                                "episodes": [
-                                    episode.record() for episode in group.episodes
-                                ],
-                            }
-                        )
-                        + "\n"
+    if resume is not None and resume["position"] != trainer.groups:
+        raise ValueError(
+            "GRPO journal position differs from the checkpoint group count."
+        )
+    with training_output(output, protocol, resume) as journal:
+        journal.report_grpo_cost(trainer.episodes)
+        if trainer.groups == args.groups:
+            return
+        with LiberoRuntime() as runtime:
+            while trainer.groups < args.groups:
+                count = min(args.groups_per_update, args.groups - trainer.groups)
+                groups = []
+                for offset in range(count):
+                    index = trainer.groups + offset
+                    task = tasks[index % len(tasks)]
+                    # Repeated tasks receive independent samples on later passes.
+                    task = LiberoTask(
+                        **{
+                            **asdict(task),
+                            "policy_seed": task.policy_seed
+                            + (index // len(tasks)) * args.group_size,
+                        }
                     )
-            metrics = trainer.update(groups)
-            with (output / "metrics.jsonl").open("a") as handle:
-                handle.write(json.dumps(metrics) + "\n")
-            logger.info("GRPO %s", metrics)
-            if trainer.groups % args.save_every == 0 or trainer.groups == args.groups:
-                trainer.save(output / f"group_{trainer.groups:06d}")
+                    group = runtime.collect_group(
+                        trainer.backend, task, args.group_size
+                    )
+                    groups.append(group)
+                    journal.append(
+                        "episodes",
+                        {
+                            "group": index,
+                            "scene_sha256": group.scene_sha256,
+                            "episodes": [
+                                episode.record() for episode in group.episodes
+                            ],
+                        },
+                    )
+                metrics = trainer.update(groups)
+                journal.append("metrics", metrics)
+                logger.info("GRPO %s", metrics)
+                if (
+                    trainer.groups % args.save_every == 0
+                    or trainer.groups == args.groups
+                ):
+                    trainer.save(
+                        output / f"group_{trainer.groups:06d}",
+                        experiment=journal.checkpoint_experiment(trainer.groups),
+                    )
+                    journal.report_grpo_cost(trainer.episodes)
 
 
 def main() -> None:

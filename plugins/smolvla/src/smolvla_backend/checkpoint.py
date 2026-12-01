@@ -15,6 +15,7 @@
 """Atomic checkpoints shared by the local trainers."""
 
 import hashlib
+import json
 import shutil
 import tempfile
 from pathlib import Path
@@ -42,7 +43,52 @@ def processor_digest(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def save_training_state(backend: Any, path: str | Path, state: dict[str, Any]) -> None:
+def write_json(path: Path, value: dict[str, Any]) -> None:
+    """Replace a JSON file after its contents have been written."""
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2))
+    temporary.replace(path)
+
+
+def verify_experiment(path: str | Path, protocol: dict[str, Any]) -> dict[str, Any]:
+    """Validate a CLI checkpoint's protocol without loading its tensors."""
+    path = Path(path)
+    if not (path / "COMPLETE").is_file():
+        raise ValueError(f"Incomplete checkpoint: {path}")
+    metadata = path / "experiment.json"
+    if not metadata.is_file():
+        raise ValueError(f"CLI resume requires experiment identity; missing in {path}.")
+    experiment = json.loads(metadata.read_text())
+    if (
+        not isinstance(experiment, dict)
+        or experiment.get("version") != 1
+        or not isinstance(experiment.get("protocol"), dict)
+        or not isinstance(experiment.get("journal"), dict)
+    ):
+        raise ValueError(
+            f"CLI resume requires a supported experiment identity in {path}."
+        )
+    saved = experiment["protocol"]
+    if saved != protocol:
+        missing = object()
+        differences = sorted(
+            key
+            for key in saved.keys() | protocol.keys()
+            if saved.get(key, missing) != protocol.get(key, missing)
+        )
+        raise ValueError(
+            f"Resume checkpoint experiment differs in: {', '.join(differences)}."
+        )
+    return experiment["journal"]
+
+
+def save_training_state(
+    backend: Any,
+    path: str | Path,
+    state: dict[str, Any],
+    *,
+    experiment: dict[str, Any] | None = None,
+) -> None:
     """Publish only complete checkpoints; preserve any existing destination."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -54,6 +100,12 @@ def save_training_state(backend: Any, path: str | Path, state: dict[str, Any]) -
         torch.save(
             {**state, "format_version": 1, "policy_version": backend.version},
             temporary / "training_state.pt",
+        )
+        write_json(
+            temporary / "experiment.json",
+            {"version": 1, "protocol": None, "journal": None}
+            if experiment is None
+            else {"version": 1, **experiment},
         )
         (temporary / "COMPLETE").write_text("1\n")
         temporary.rename(path)

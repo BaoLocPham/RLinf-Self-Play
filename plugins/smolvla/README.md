@@ -10,10 +10,6 @@ The package does not import RLinf, Ray, Hydra, or FSDP. The parent RLinf code is
 unchanged. Start with one GPU; distributed training is outside this plugin's
 scope. [Implementation task list](../../smolvla_tasks.json)
 
-Two recovery issues remain open: CLI resume does not bind a checkpoint to the
-declared experiment, and interrupted GRPO runs can duplicate journal records.
-See [TODO.md](TODO.md) for the review findings and regression-test requirements.
-
 ## Install
 
 From the parent repository, in the existing pinned SmolVLA environment:
@@ -198,22 +194,44 @@ For a task manifest, add `--tasks plugins/smolvla/examples/tasks.json` to GRPO.
 For a selected demonstration set, add `--episodes selected_episode_indices.json`
 to SFT. The latter file must contain a plain JSON list of episode indices.
 
-SFT saves `step_XXXXXX`; GRPO saves `group_XXXXXX`. Each complete checkpoint has
-`pretrained_model/`, `training_state.pt` and `COMPLETE`. The exported model can
-be loaded by the original LeRobot evaluator. Training checkpoints also preserve
+SFT saves `step_XXXXXX`. GRPO saves `group_XXXXXX`. Each new complete checkpoint
+has `pretrained_model/`, `training_state.pt`, `experiment.json` and `COMPLETE`.
+The original LeRobot evaluator can load the exported model. Checkpoints preserve
 optimizer state, counters and RNGs; SFT includes data order when a loader is
 supplied, and GRPO includes the original frozen expert reference.
 
-Repeat the training command with the same protocol and add, for example,
-`--resume "$RUN_ROOT/grpo/group_000008"`. Keep the original group/step budget,
-initial checkpoint, task manifest and SDE settings. Evaluation resumes
-automatically from completed per-episode JSON files. Existing checkpoint
-directories are never overwritten.
+Repeat the training command with the same protocol and add
+`--resume "$RUN_ROOT/grpo/group_000008"` for a GRPO resume. The CLI compares the
+requested protocol with the checkpoint before loading training data or creating
+output. Keep the original initialization, normalization, and training schedule.
+For SFT, also keep the same dataset path, episode selection, and loader worker
+count. The dataset snapshot records metadata hashes and shard sizes and
+modification times. Keep that dataset immutable during training. For GRPO, keep
+the original task manifest and SDE settings.
+
+Resume the latest checkpoint in its original output directory to retain journal
+history. Recovery moves records written after that checkpoint into `recovery/`,
+including any interrupted final line. A new output directory starts its
+journals at the checkpoint position and leaves the source journals in place.
+Use a new output to continue from an earlier checkpoint.
+
+GRPO writes `summary.json` on recovery and at each checkpoint. It reports
+committed training episodes and recorded simulator episodes, including complete
+records archived from this output's failed attempts. A new output inherits the
+checkpoint's committed episode count. The summary counts unreadable episode
+records separately. Work interrupted before it reaches the episode journal has
+no recorded episode count.
+
+CLI resume requires a checkpoint saved by the CLI with experiment metadata.
+To use the weights from an older checkpoint for a fresh run, pass its
+`pretrained_model/` directory as `--checkpoint` and choose a new output.
+Evaluation resumes automatically from completed per-episode JSON files.
 
 In Python, use `GRPOTrainer.restore(path, device="cuda")` or
 `SFTTrainer.restore(path, device="cuda", data_loader=loader)` and use the returned
-trainer's `backend`. The original GRPO reference survives restore; it is not
-replaced by the resumed policy. Restore only trusted local training checkpoints.
+trainer's `backend`. Python restore retains the original GRPO reference and
+accepts older checkpoints and checkpoints from a caller-owned loop. Restore
+only trusted local training checkpoints.
 
 ## Protocol and validation
 
@@ -237,7 +255,8 @@ python -m smolvla_backend.validate --checkpoint "$CHECKPOINT" --dataset "$DATASE
 ```
 
 The CPU suite checks numerical derivatives, masks, episode balancing, stale
-replay rejection, reference preservation and task manifests. The GPU validator
+replay rejection, reference preservation, task manifests and CLI recovery.
+The GPU validator
 uses real weights, rendered observations and demonstrations; it checks exact
 preprocessing/action parity, SDE replay, real backward updates, strict export,
 and the next SFT update after optimizer/data/RNG recovery. It updates disposable

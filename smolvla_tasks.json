@@ -84,22 +84,24 @@
     },
     {
       "id": "resume_experiment_identity",
-      "status": "pending",
+      "status": "complete",
       "task": "Bind SFT/GRPO CLI resume to persisted checkpoint experiment identity",
       "priority": "high",
       "evidence": [
         "Review reproduced accepting a full-data resume checkpoint while recording one-shot initialization in the new protocol.",
-        "Deferred by explicit user instruction; acceptance checks and handoff are in plugins/smolvla/TODO.md."
+        "CLI checkpoints preserve the experiment protocol and reject mismatched resumes before loading training data.",
+        "CPU regressions cover initialization, normalization, dataset and episode selection, task manifests, and the legacy checkpoint policy."
       ]
     },
     {
       "id": "resume_journal_recovery",
-      "status": "pending",
+      "status": "complete",
       "task": "Reconcile episode/metric journals with restored checkpoints and retain attempt accounting",
       "priority": "medium",
       "evidence": [
         "An interruption after append but before checkpoint save causes resumed GRPO to append the same group IDs again.",
-        "Deferred by explicit user instruction; acceptance checks and handoff are in plugins/smolvla/TODO.md."
+        "Checkpoint journal offsets drive recovery and retain excluded records, including a truncated final line.",
+        "CPU regressions cover repeated recovery, simulator cost accounting, and resuming in both the original and a new output directory."
       ]
     }
   ],
@@ -114,5 +116,5 @@
     ],
     "runtime": "Direct single-GPU backend; no RLinf/Ray/Hydra/FSDP runtime required"
   },
-  "review_status": "Two recovery fixes are pending and intentionally deferred by the user; the existing baseline implementation is committed as-is."
+  "review_status": "Both CLI recovery fixes are implemented with CPU regression coverage."
 }

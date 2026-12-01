@@ -25,6 +25,15 @@ transitions reproduced their sampling density before the update. The recovered
 reference remained distinct from the trained policy; it was not reset to the
 latest weights.
 
+## CLI recovery regressions
+
+The expanded suite passed 30 tests on CPU with PyTorch 2.8.0. It covers
+cross-experiment resume rejection, SFT data-order recovery, and GRPO recovery
+in the original output and in a new output. Fault injection interrupts
+checkpoint saves after journal appends and interrupts journal recovery after
+truncation. The tests verify archived records, simulator episode counts, and
+the original GRPO reference.
+
 ## LIBERO integration evaluation
 
 The existing full-data SFT checkpoint was evaluated on all 40 standard tasks,

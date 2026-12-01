@@ -18,12 +18,13 @@ import copy
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
-from smolvla_backend import GRPOTrainer, LiberoTask, SmolVLABackend
+from smolvla_backend import GRPOTrainer, LiberoTask, SmolVLABackend, cli, training
 from smolvla_backend.flow import log_density, sample, transition
 from smolvla_backend.libero import (
     Episode,
@@ -34,6 +35,7 @@ from smolvla_backend.libero import (
 )
 from smolvla_backend.loss import flow_grpo_loss
 from torch import nn
+from torchdata.stateful_dataloader import StatefulDataLoader
 
 
 class TinyVendorVLM(nn.Module):
@@ -72,7 +74,32 @@ class TinyVendorPolicy(nn.Module):
     def __init__(self):
         super().__init__()
         self.model = TinyVendorFlow()
-        self.config = SimpleNamespace(num_steps=2, chunk_size=50, max_action_dim=32)
+        self.config = SimpleNamespace(
+            num_steps=2,
+            chunk_size=50,
+            max_action_dim=32,
+            optimizer_grad_clip_norm=1.0,
+            get_optimizer_preset=lambda: SimpleNamespace(
+                build=lambda params: torch.optim.SGD(params, lr=0.01, momentum=0.9)
+            ),
+            get_scheduler_preset=lambda: SimpleNamespace(
+                build=lambda optimizer, num_training_steps: (
+                    torch.optim.lr_scheduler.CosineAnnealingLR(
+                        optimizer, num_training_steps
+                    )
+                )
+            ),
+        )
+
+    def get_optim_params(self):
+        return self.parameters()
+
+    def forward(self, batch):
+        return self.model.state_proj(batch["observation.state"]).square().mean(), {}
+
+    def save_pretrained(self, path):
+        path.mkdir()
+        torch.save(self.state_dict(), path / "model.safetensors")
 
     def _prepare_batch(self, batch):
         return batch
@@ -104,8 +131,7 @@ def chunk(model, executed=3):
     )
 
 
-def group(model, successes=(True, False)):
-    task = LiberoTask("libero_spatial", 0)
+def group(model, successes=(True, False), task=LiberoTask("libero_spatial", 0)):
     return RolloutGroup(
         task,
         "scene",
@@ -313,3 +339,305 @@ def test_processor_identity_changes_when_normalization_changes(tmp_path):
     first = processor_digest(tmp_path)
     statistics.write_bytes(b"second normalization")
     assert processor_digest(tmp_path) != first
+
+
+class TinyVendorProcessor:
+    def __call__(self, batch):
+        return batch
+
+    def save_pretrained(self, path, *, config_filename):
+        (path / config_filename).write_text("{}")
+
+
+class TinyLibero:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def collect_group(self, model, task, group_size):
+        assert group_size == 2
+        return group(model, (True, task.task_id == 1), task)
+
+
+@pytest.fixture
+def cli_inputs(tmp_path, monkeypatch):
+    def load_vendor_checkpoint(cls, config):
+        model = backend()
+        model.eta = config["sde_eta"]
+        model.preprocessor = model.postprocessor = TinyVendorProcessor()
+        model.policy.load_state_dict(
+            torch.load(
+                Path(config["model_path"]) / "model.safetensors", weights_only=True
+            )
+        )
+        return model
+
+    def load_demonstrations(root, *, batch_size, num_workers, episodes, seed):
+        return StatefulDataLoader(
+            [{"observation.state": torch.full((8,), i / 8)} for i in range(8)],
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=True,
+            generator=torch.Generator().manual_seed(seed),
+        )
+
+    monkeypatch.setattr(
+        SmolVLABackend, "_from_checkpoint", classmethod(load_vendor_checkpoint)
+    )
+    monkeypatch.setattr(cli, "make_sft_loader", load_demonstrations)
+    monkeypatch.setattr(cli, "LiberoRuntime", TinyLibero)
+    initial = tmp_path / "full-data"
+    backend().policy.save_pretrained(initial)
+    (initial / "policy_preprocessor.json").write_text("{}")
+    data = tmp_path / "dataset" / "data"
+    data.mkdir(parents=True)
+    (data / "file-000.parquet").write_bytes(b"original demonstrations")
+    tasks = tmp_path / "tasks.json"
+    tasks.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "tasks": [
+                    {"suite": "libero_spatial", "task_id": task} for task in (0, 1)
+                ],
+            }
+        )
+    )
+    return SimpleNamespace(
+        checkpoint=str(initial),
+        output=str(tmp_path / "run"),
+        resume=None,
+        device="cpu",
+        seed=7,
+        save_every=1,
+        dataset=str(tmp_path / "dataset"),
+        batch_size=2,
+        num_workers=0,
+        episodes=None,
+        initialization="checkpoint",
+        steps=2,
+        groups=3,
+        group_size=2,
+        groups_per_update=1,
+        lr=1e-6,
+        eta=0.4,
+        tasks=str(tasks),
+    )
+
+
+def read_jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def interrupt_checkpoint(monkeypatch, name):
+    save = training.save_training_state
+
+    def interrupt(backend, path, state, **kwargs):
+        if path.name == name:
+            raise InterruptedError(name)
+        save(backend, path, state, **kwargs)
+
+    monkeypatch.setattr(training, "save_training_state", interrupt)
+
+
+@pytest.mark.parametrize(
+    ("setting", "field"),
+    [
+        ("checkpoint", "initial_checkpoint_sha256"),
+        ("normalization", "processors_sha256"),
+        ("dataset", "dataset_root"),
+        ("dataset_contents", "dataset_snapshot_sha256"),
+        ("episodes", "episodes"),
+        ("initialization", "initialization"),
+    ],
+)
+def test_sft_resume_rejects_a_different_experiment_before_loading_data(
+    cli_inputs, tmp_path, monkeypatch, setting, field
+):
+    args = cli_inputs
+    args.steps = 1
+    cli.sft(args)
+    args.resume = str(tmp_path / "run" / "step_000001")
+    args.output = str(tmp_path / "mismatched")
+    one_shot = tmp_path / "one-shot"
+    if setting == "checkpoint":
+        model = backend()
+        with torch.no_grad():
+            model.policy.model.state_proj.weight.add_(1)
+        model.policy.save_pretrained(one_shot)
+        (one_shot / "policy_preprocessor.json").write_text("{}")
+        args.checkpoint = str(one_shot)
+    elif setting == "normalization":
+        (tmp_path / "full-data" / "policy_preprocessor.json").write_text(
+            '{"changed": true}'
+        )
+    elif setting == "dataset":
+        args.dataset = str(tmp_path / "other-dataset")
+    elif setting == "dataset_contents":
+        (Path(args.dataset) / "data" / "file-000.parquet").write_bytes(b"replacement")
+    elif setting == "episodes":
+        selected = tmp_path / "episodes.json"
+        selected.write_text("[0]")
+        args.episodes = str(selected)
+    else:
+        args.initialization = "vlm_only"
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A mismatched resume loaded demonstrations")
+
+    monkeypatch.setattr(cli, "make_sft_loader", forbidden)
+    with pytest.raises(ValueError, match=field):
+        cli.sft(args)
+    assert not (tmp_path / "mismatched").exists()
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_unbound_checkpoints_remain_available_to_python_callers(
+    cli_inputs, tmp_path, legacy
+):
+    args = cli_inputs
+    args.resume = tmp_path / "python-checkpoint"
+    policy = SmolVLABackend.load(args.checkpoint, "cpu")
+    trainer = training.SFTTrainer(policy, args.steps)
+    trainer.save(args.resume)
+    if legacy:
+        (args.resume / "experiment.json").unlink()
+    with pytest.raises(ValueError, match="requires .*experiment identity"):
+        cli.sft(args)
+    assert not (tmp_path / "run").exists()
+    assert training.SFTTrainer.restore(args.resume, "cpu").steps == 0
+
+
+def test_grpo_resume_rejects_changed_task_manifest_before_loading_model(
+    cli_inputs, tmp_path, monkeypatch
+):
+    args = cli_inputs
+    args.groups = 1
+    cli.grpo(args)
+    args.resume = tmp_path / "run" / "group_000001"
+    args.output = tmp_path / "mismatched"
+    # Even a manifest with the same task list has different source provenance.
+    manifest = tmp_path / "tasks.json"
+    manifest.write_text(manifest.read_text() + "\n")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A mismatched resume loaded model weights")
+
+    monkeypatch.setattr(SmolVLABackend, "load", forbidden)
+    with pytest.raises(ValueError, match="tasks"):
+        cli.grpo(args)
+    assert not args.output.exists()
+
+
+def test_sft_resume_recovers_metrics_in_place_and_in_a_new_output(
+    cli_inputs, tmp_path, monkeypatch
+):
+    args = cli_inputs
+    output = tmp_path / "run"
+    with monkeypatch.context() as fault:
+        interrupt_checkpoint(fault, "step_000002")
+        with pytest.raises(InterruptedError):
+            cli.sft(args)
+    interrupted = read_jsonl(output / "metrics.jsonl")
+    assert [row["steps"] for row in interrupted] == [1, 2]
+    args.resume = output / "step_000001"
+    args.output = fork = tmp_path / "fork"
+    cli.sft(args)
+    assert [row["steps"] for row in read_jsonl(fork / "metrics.jsonl")] == [2]
+    assert len(read_jsonl(output / "metrics.jsonl")) == 2
+    assert not (output / "recovery").exists()
+
+    args.output = output
+    cli.sft(args)
+    rows = read_jsonl(output / "metrics.jsonl")
+    assert rows == interrupted
+    assert rows[-1] == read_jsonl(fork / "metrics.jsonl")[0]
+    (archived,) = (output / "recovery").glob("metrics-*.jsonl")
+    assert [row["steps"] for row in read_jsonl(archived)] == [2]
+    args.resume = output / "step_000002"
+    cli.sft(args)
+    assert read_jsonl(output / "metrics.jsonl") == rows
+    assert list((output / "recovery").glob("metrics-*.jsonl")) == [archived]
+    args.resume = output / "step_000001"
+    with pytest.raises(ValueError, match="newer checkpoint"):
+        cli.sft(args)
+    assert read_jsonl(output / "metrics.jsonl") == rows
+
+
+def test_grpo_resume_recovers_journals_and_counts_repeated_attempts(
+    cli_inputs, tmp_path, monkeypatch
+):
+    args = cli_inputs
+    output = tmp_path / "run"
+    with monkeypatch.context() as fault:
+        interrupt_checkpoint(fault, "group_000002")
+        with pytest.raises(InterruptedError):
+            cli.grpo(args)
+    episodes = output / "episodes.jsonl"
+    assert [row["group"] for row in read_jsonl(episodes)] == [0, 1]
+    with episodes.open("ab") as handle:
+        handle.write(b'{"group":')
+    args.resume = output / "group_000001"
+    args.output = fork = tmp_path / "fork"
+    with monkeypatch.context() as fault:
+        interrupt_checkpoint(fault, "group_000002")
+        with pytest.raises(InterruptedError):
+            cli.grpo(args)
+    cli.grpo(args)
+    assert episodes.read_bytes().endswith(b'{"group":')
+    assert [row["group"] for row in read_jsonl(fork / "episodes.jsonl")] == [1, 2]
+    assert json.loads((fork / "summary.json").read_text()) == {
+        "committed_episodes": 6,
+        "simulator_episodes_recorded": 8,
+        "excluded_simulator_episodes_recorded": 2,
+        "unreadable_episode_records": 0,
+    }
+
+    args.output = output
+    rename = type(output).rename
+
+    def interrupt_archive_publication(path, target):
+        if path.suffix == ".pending":
+            raise InterruptedError("journal recovery")
+        return rename(path, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(type(output), "rename", interrupt_archive_publication)
+        with pytest.raises(InterruptedError, match="journal recovery"):
+            cli.grpo(args)
+
+    with monkeypatch.context() as fault:
+        interrupt_checkpoint(fault, "group_000002")
+        with pytest.raises(InterruptedError):
+            cli.grpo(args)
+    cli.grpo(args)
+    assert [row["group"] for row in read_jsonl(episodes)] == [0, 1, 2]
+    assert [row["episodes"] for row in read_jsonl(output / "metrics.jsonl")] == [
+        2,
+        4,
+        6,
+    ]
+    archives = list((output / "recovery").glob("episodes-*.jsonl"))
+    assert len(archives) == 2
+    discarded = sorted(path.read_bytes() for path in archives)
+    assert discarded[1] == discarded[0] + b'{"group":'
+    assert json.loads(discarded[0])["group"] == 1
+    assert len(list((output / "recovery").glob("metrics-*.jsonl"))) == 2
+    assert not list((output / "recovery").glob("*.pending"))
+    summary = {
+        "committed_episodes": 6,
+        "simulator_episodes_recorded": 10,
+        "excluded_simulator_episodes_recorded": 4,
+        "unreadable_episode_records": 1,
+    }
+    assert json.loads((output / "summary.json").read_text()) == summary
+    original = GRPOTrainer.restore(args.resume, "cpu")
+    args.resume = output / "group_000003"
+    completed = GRPOTrainer.restore(args.resume, "cpu")
+    for key, value in original.reference.state_dict().items():
+        torch.testing.assert_close(value, completed.reference.state_dict()[key])
+    cli.grpo(args)
+    assert json.loads((output / "summary.json").read_text()) == summary
+    assert sorted((output / "recovery").glob("episodes-*.jsonl")) == sorted(archives)

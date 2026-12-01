@@ -14,12 +14,33 @@
 
 """Pinned LeRobot demonstration chunks for the standalone SFT trainer."""
 
+import hashlib
+import json
 from pathlib import Path
 
 import torch
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 DATASET_REVISION = "a1aaacb7f6cd6ee5fb43120f673cebb0cfea7dd4"
+
+
+def dataset_digest(root: Path) -> str:
+    """Identify a local dataset snapshot from metadata and shard file stats."""
+    digest = hashlib.sha256()
+    for section in ("meta", "data", "videos"):
+        for path in sorted((root / section).rglob("*")):
+            if not path.is_file():
+                continue
+            if section == "meta":
+                with path.open("rb") as handle:
+                    signature = hashlib.file_digest(handle, "sha256").hexdigest()
+            else:
+                stat = path.stat()
+                signature = [stat.st_size, stat.st_mtime_ns]
+            digest.update(
+                json.dumps([path.relative_to(root).as_posix(), signature]).encode()
+            )
+    return digest.hexdigest()
 
 
 def make_sft_loader(
