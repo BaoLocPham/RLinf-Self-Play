@@ -1,0 +1,133 @@
+{
+  "date": "2026-12-01",
+  "hardware": "NVIDIA L40S",
+  "slurm_allocation": 5048552,
+  "versions": {
+    "torch": "2.8.0+cu128",
+    "torchvision": "0.23.0+cu128",
+    "lerobot": "0.4.4",
+    "transformers": "4.57.1",
+    "hf-libero": "0.1.3",
+    "mujoco": "3.3.2",
+    "torchcodec": "0.6.0",
+    "torchdata": "0.11.0"
+  },
+  "cpu_tests": {
+    "passed": 19
+  },
+  "inference_and_sft_recovery": {
+    "device": "cuda",
+    "torch": "2.8.0+cu128",
+    "checkpoint": "/vast/s226684402/self-evol/artifacts/smolvla/runs/libero-rtx6000-20261125T115928/outputs/train/checkpoints/100000/pretrained_model",
+    "preprocessing_parity": true,
+    "ode_action_parity": true,
+    "simulator_actions": 10,
+    "sde_logp_drift": 0.0,
+    "rl_state_projector_gradient": 37.2877082824707,
+    "rl_optimizer_update": true,
+    "real_data_sft_loss": 0.013044754043221474,
+    "strict_export_reload": true,
+    "sft_data_optimizer_rng_recovery": true,
+    "sft_recovered_step": 2,
+    "passed": true
+  },
+  "libero_40_episodes": {
+    "complete": true,
+    "episodes": 40,
+    "success_rate": 0.875,
+    "suites": {
+      "libero_spatial": {
+        "episodes": 10,
+        "success_rate": 0.9
+      },
+      "libero_object": {
+        "episodes": 10,
+        "success_rate": 0.9
+      },
+      "libero_goal": {
+        "episodes": 10,
+        "success_rate": 0.9
+      },
+      "libero_10": {
+        "episodes": 10,
+        "success_rate": 0.8
+      }
+    }
+  },
+  "matched_baseline_comparison": {
+    "episodes": 40,
+    "success_agreement": 40,
+    "step_agreement": 40,
+    "differences": []
+  },
+  "grpo_updates": [
+    {
+      "updates": 0.0,
+      "episodes": 4.0,
+      "zero_learning_signal": 1.0
+    },
+    {
+      "updates": 0.0,
+      "episodes": 8.0,
+      "zero_learning_signal": 1.0
+    },
+    {
+      "loss": 2.7755575615628914e-17,
+      "pg": 2.7755575615628914e-17,
+      "kl": 0.0,
+      "ratio": 0.9999999999999994,
+      "clip_fraction": 0.0,
+      "max_logp_drift": 0.0,
+      "grad_norm": 17.427003860473633,
+      "updates": 1.0,
+      "episodes": 12.0,
+      "zero_learning_signal": 0.0
+    },
+    {
+      "loss": 0.0021807324318658897,
+      "pg": -1.0755285551056204e-16,
+      "kl": 0.21807217331730672,
+      "ratio": 0.9999999999999993,
+      "clip_fraction": 0.0,
+      "max_logp_drift": 0.0,
+      "grad_norm": 24.199562072753906,
+      "updates": 2.0,
+      "episodes": 16.0,
+      "zero_learning_signal": 0.0
+    }
+  ],
+  "grpo_recovery": {
+    "passed": true,
+    "groups": 4,
+    "episodes": 16,
+    "updates": 2,
+    "original_reference_restored": true,
+    "reference_distinct_from_trained_policy": true,
+    "optimizer_state_restored": true,
+    "rng_restored": true
+  },
+  "initial_checkpoints": {
+    "full_data": {
+      "path": "/vast/s226684402/self-evol/artifacts/smolvla/runs/libero-rtx6000-20261125T115928/outputs/train/checkpoints/100000/pretrained_model",
+      "sha256": "9de213027aef0fd858bc3056f6dc8b27ac449008d31eb029553e8f4eedeff558"
+    },
+    "one_shot": {
+      "path": "/vast/s226684402/self-evol/artifacts/smolvla/runs/libero-oneshot-20261126T052544/outputs/train/checkpoints/100000/pretrained_model",
+      "sha256": "116561089c4a623828fc7685923beb9920be721cb6618b8497615b55dce70483"
+    }
+  },
+  "artifact_root": "/vast/s226684402/self-evol/artifacts/smolvla/runs/rlinf-plugin-20261201",
+  "limitations": [
+    "40-episode LIBERO integration evaluation, not the full 2,000-episode protocol",
+    "Short SFT/GRPO functionality checks; no policy-improvement claim",
+    "Single-GPU execution; no distributed runner or self-play implementation"
+  ],
+  "sft_cli": {
+    "steps": 1,
+    "batch_size": 1,
+    "loss": 0.012796278111636639,
+    "complete_checkpoint": true
+  },
+  "dependency_check": "No broken requirements found.",
+  "repository_checks": "No critical or major findings."
+}

@@ -1,0 +1,118 @@
+{
+  "objective": "Provide an independently installable SmolVLA SFT/GRPO backend for an external self-play framework; self-play itself is out of scope.",
+  "updated": "2026-12-01",
+  "tasks": [
+    {
+      "id": "environment",
+      "status": "complete",
+      "task": "Resolve an isolated pinned environment and L40S validation access",
+      "evidence": [
+        "Isolated workspace overlay .venv-smolvla installed; original SmolVLA environment preserved.",
+        "L40S validation completed on allocation 5048552; generated model/checkpoint artifacts stored on /vast.",
+        "pip check passed: No broken requirements found. L40S allocation released after validation."
+      ]
+    },
+    {
+      "id": "adapter",
+      "status": "complete",
+      "task": "Provide a standalone SmolVLA backend without the RLinf runtime",
+      "evidence": [
+        "Independently installable package plugins/smolvla exposes SmolVLABackend, SFTTrainer, GRPOTrainer and LiberoRuntime.",
+        "Import test verifies no RLinf, Ray or LeRobot module is loaded just by importing the plugin.",
+        "Exact preprocessing/ODE parity, SDE replay drift 0.0 and strict model export/reload passed on L40S."
+      ]
+    },
+    {
+      "id": "libero_parity",
+      "status": "complete",
+      "task": "Match reset, observation, action and ODE evaluation behavior",
+      "evidence": [
+        "All 40 standard LIBERO tasks evaluated from initial state 0: 35/40 successes.",
+        "All 40 success outcomes and all 40 episode lengths matched saved SmolVLA-reproduce results for the identical task/start/seed pairs.",
+        "The full 2,000-episode benchmark is available as a command, not claimed as newly completed."
+      ]
+    },
+    {
+      "id": "sft",
+      "status": "complete",
+      "task": "Provide standalone SFT data loading, optimizer steps and checkpoint recovery",
+      "evidence": [
+        "Standalone data loader and SFT optimizer/scheduler implemented using pinned LeRobot presets.",
+        "L40S recovery reproduced the next data batch, loss and updated weights exactly after restoring optimizer, data order and RNG.",
+        "Public SFT CLI completed one real-data update and saved a complete checkpoint."
+      ]
+    },
+    {
+      "id": "grpo",
+      "status": "complete",
+      "task": "Implement SDE replay, mean-only advantages, reference KL and episode-balanced updates",
+      "evidence": [
+        "Real LIBERO-Object run collected four groups of four episodes: two genuine optimizer updates and two zero-signal skips; max replay log-density drift 0.0.",
+        "Recovered optimizer, counters, RNG and original frozen expert reference exactly.",
+        "Host-supplied scalar rewards, group identity, action masks, episode weights and stale-replay rejection tested."
+      ]
+    },
+    {
+      "id": "task_source",
+      "status": "complete",
+      "task": "Expose fixed LIBERO task selection and provenance for future self-play curricula",
+      "evidence": [
+        "LiberoTask, RolloutGroup and versioned JSON task manifests expose the external framework boundary with source SHA256.",
+        "No self-play algorithm, task generator, curriculum or proposer/solver objective implemented."
+      ]
+    },
+    {
+      "id": "validation",
+      "status": "complete",
+      "task": "Run CPU tests, real L40S SFT/RL checks, checkpoint recovery and LIBERO evaluation",
+      "evidence": [
+        "19 CPU tests passed; standalone import and Ruff checks passed.",
+        "L40S real-weight, real-demonstration and simulator checks passed.",
+        "Repository route check passed with no critical or major findings.",
+        "Detailed measured evidence is in plugins/smolvla/validation/l40s-20261201.json."
+      ]
+    },
+    {
+      "id": "documentation",
+      "status": "complete",
+      "task": "Document commands, protocol, measured results and remaining limitations",
+      "evidence": [
+        "English-only entry point PLUGIN.md and detailed plugins/smolvla/README.md explain calling the repository as an external VLA-training plugin.",
+        "Fixed-task integration example, task manifest, CLI examples, checkpoints, reward ownership and validation limits documented.",
+        "Chinese documentation removed at the user's request."
+      ]
+    },
+    {
+      "id": "resume_experiment_identity",
+      "status": "pending",
+      "task": "Bind SFT/GRPO CLI resume to persisted checkpoint experiment identity",
+      "priority": "high",
+      "evidence": [
+        "Review reproduced accepting a full-data resume checkpoint while recording one-shot initialization in the new protocol.",
+        "Deferred by explicit user instruction; acceptance checks and handoff are in plugins/smolvla/TODO.md."
+      ]
+    },
+    {
+      "id": "resume_journal_recovery",
+      "status": "pending",
+      "task": "Reconcile episode/metric journals with restored checkpoints and retain attempt accounting",
+      "priority": "medium",
+      "evidence": [
+        "An interruption after append but before checkpoint save causes resumed GRPO to append the same group IDs again.",
+        "Deferred by explicit user instruction; acceptance checks and handoff are in plugins/smolvla/TODO.md."
+      ]
+    }
+  ],
+  "scope": {
+    "provided": "VLA training plugin; SmolVLA is the first supported model",
+    "caller_owned": [
+      "self-play",
+      "task generation",
+      "curriculum",
+      "reward objectives",
+      "scheduling"
+    ],
+    "runtime": "Direct single-GPU backend; no RLinf/Ray/Hydra/FSDP runtime required"
+  },
+  "review_status": "Two recovery fixes are pending and intentionally deferred by the user; the existing baseline implementation is committed as-is."
+}

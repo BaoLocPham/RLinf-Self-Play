@@ -130,6 +130,8 @@ jobs:
               - '.github/workflows/embodied-e2e-tests.yml'
               - '.github/scripts/ascend_ci_workspace.sh'
             toolkits_no_ci_filter: &toolkits_no_ci
+              # The standalone backend has its own CPU-only workflow.
+              - 'plugins/smolvla/**'
               - 'toolkits/standalone_eval_scripts/**'
               - 'toolkits/realworld_check/**'
               - 'toolkits/replay_buffer/**'

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "tasks": [
+    {"suite": "libero_object", "task_id": 0, "initial_state_index": 0, "policy_seed": 1000},
+    {"suite": "libero_object", "task_id": 1, "initial_state_index": 0, "policy_seed": 1004}
+  ]
+}
