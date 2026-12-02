@@ -24,7 +24,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from smolvla_backend import GRPOTrainer, LiberoTask, SmolVLABackend, cli, training
+from smolvla_backend import (
+    GRPOTrainer,
+    LiberoRuntime,
+    LiberoTask,
+    SmolVLABackend,
+    cli,
+    training,
+)
 from smolvla_backend.flow import log_density, sample, transition
 from smolvla_backend.libero import (
     Episode,
@@ -328,6 +335,17 @@ def test_group_scene_verification():
     assert_same_scene(observation, observation)
     with pytest.raises(RuntimeError, match="differs"):
         assert_same_scene(observation, {**observation, "state": np.ones(8)})
+
+
+def test_generated_start_requires_valid_offset_and_destination(tmp_path):
+    task = LiberoTask("libero_object", 0)
+    with LiberoRuntime() as runtime:
+        with pytest.raises(ValueError, match="NPZ destination"):
+            runtime.prepare_start(task, tmp_path / "invalid.json")
+        with pytest.raises(ValueError, match="finite XY offset"):
+            runtime.prepare_start(task, tmp_path / "start.npz", offset_xy=(np.nan, 0.0))
+        with pytest.raises(ValueError, match="requires a movable object"):
+            runtime.prepare_start(task, tmp_path / "start.npz", offset_xy=(0.02, 0.0))
 
 
 def test_processor_identity_changes_when_normalization_changes(tmp_path):

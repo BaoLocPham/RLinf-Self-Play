@@ -119,6 +119,10 @@ class RolloutGroup:
     episodes: list[Episode]
 
 
+class InvalidGeneratedStart(ValueError):
+    """A proposed scene failed simulator validation."""
+
+
 def assert_same_scene(reference: Any, observed: Any, path: str = "") -> None:
     """Check raw robot state and rendered images after a grouped reset."""
     if isinstance(reference, dict):
@@ -143,7 +147,7 @@ def assert_same_scene(reference: Any, observed: Any, path: str = "") -> None:
 
 
 def _grouped_env_class() -> type:
-    from lerobot.envs.libero import LiberoEnv
+    from lerobot.envs.libero import LiberoEnv, get_libero_dummy_action
 
     class GroupedLiberoEnv(LiberoEnv):
         snapshot = None
@@ -164,18 +168,97 @@ def _grouped_env_class() -> type:
             raw = base._get_observations(force_update=True)
             return self._format_raw_obs(raw), {"is_success": False}
 
-        def start_group(self, state_id, seed):
-            self.snapshot = None
-            if not 0 <= state_id < len(self._init_states):
-                raise ValueError(f"Unavailable initial state {state_id}.")
-            self.init_state_id = state_id
-            super().reset(seed=seed)
+        def capture_start(self):
             self.snapshot = self._env.sim.get_state().flatten().copy()
             self.warmstart = self._env.sim.data.qacc_warmstart.copy()
             self.control_snapshot = self._env.sim.data.ctrl.copy()
             self.gripper_snapshot = [
                 robot.gripper.current_action.copy() for robot in self._env.robots
             ]
+
+        def start_group(self, state_id, seed):
+            self.snapshot = None
+            if not 0 <= state_id < len(self._init_states):
+                raise ValueError(f"Unavailable initial state {state_id}.")
+            self.init_state_id = state_id
+            super().reset(seed=seed)
+            self.capture_start()
+            return self.reset(seed=seed)[0]
+
+        def model_digest(self):
+            return hashlib.sha256(self._env.sim.model.get_xml().encode()).hexdigest()
+
+        def prepare_start(self, task, path, object_name, offset_xy):
+            seed = task.reset_seed
+            self.snapshot = None
+            super().reset(seed=seed)
+            model_sha256 = self.model_digest()
+            if object_name is not None:
+                objects = self._env.env.objects_dict
+                if object_name not in objects:
+                    raise ValueError(
+                        f"Expected a movable LIBERO object, got {object_name}."
+                    )
+                joint = objects[object_name].joints[-1]
+                sim = self._env.sim
+                pose = sim.data.get_joint_qpos(joint).copy()
+                if pose.shape != (7,):
+                    raise ValueError(f"Expected a free joint for {object_name}.")
+                pose[:2] += offset_xy
+                sim.data.set_joint_qpos(joint, pose)
+                sim.forward()
+                for _ in range(self.num_steps_wait):
+                    self._env.step(get_libero_dummy_action())
+                settled = sim.data.get_joint_qpos(joint)
+                if np.max(np.abs(settled[:3] - pose[:3])) > 0.02:
+                    raise InvalidGeneratedStart(
+                        f"Object {object_name} moved while settling."
+                    )
+            self.capture_start()
+            arrays = {
+                "snapshot": self.snapshot,
+                "warmstart": self.warmstart,
+                "control": self.control_snapshot,
+                "gripper": np.stack(self.gripper_snapshot),
+            }
+            if any(not np.isfinite(values).all() for values in arrays.values()):
+                raise InvalidGeneratedStart(
+                    "Generated scene has nonfinite simulator state."
+                )
+            self.reset(seed=seed)
+            if self._env.check_success():
+                raise InvalidGeneratedStart(
+                    "Generated scene already satisfies its goal."
+                )
+            np.savez_compressed(
+                path,
+                model_sha256=model_sha256,
+                suite=task.suite,
+                task_id=task.task_id,
+                reset_seed=seed,
+                **arrays,
+            )
+            return hashlib.sha256(self.snapshot.tobytes()).hexdigest()
+
+        def restore_start(self, task, path):
+            seed = task.reset_seed
+            self.snapshot = None
+            super().reset(seed=seed)
+            with np.load(path, allow_pickle=False) as data:
+                identity = tuple(
+                    data[key].item() for key in ("suite", "task_id", "reset_seed")
+                )
+                if (
+                    identity != (task.suite, task.task_id, seed)
+                    or data["model_sha256"].item() != self.model_digest()
+                ):
+                    raise ValueError(
+                        f"Prepared start {path} does not match task, seed, and simulator model."
+                    )
+                self.snapshot = data["snapshot"]
+                self.warmstart = data["warmstart"]
+                self.control_snapshot = data["control"]
+                self.gripper_snapshot = data["gripper"]
             return self.reset(seed=seed)[0]
 
     return GroupedLiberoEnv
@@ -213,8 +296,15 @@ class LiberoRuntime:
     def __init__(self) -> None:
         self.env, self.active = None, None
 
-    def select_task(self, task: LiberoTask) -> None:
-        if self.active == (task.suite, task.task_id):
+    def select_task(self, task: LiberoTask, *, generated: bool = False) -> None:
+        """Load a task with benchmark states or seeded native resets.
+
+        Args:
+            task: LIBERO task definition.
+            generated: Use the native placement sampler for generated starts.
+        """
+        key = (task.suite, task.task_id, generated)
+        if self.active == key:
             return
         from libero.libero import benchmark
 
@@ -227,12 +317,42 @@ class LiberoRuntime:
             observation_height=256,
             observation_width=256,
             obs_type="pixels_agent_pos",
-            init_states=True,
+            init_states=not generated,
             n_envs=1,
             control_mode="relative",
             num_steps_wait=10,
         )
-        self.active = (task.suite, task.task_id)
+        self.active = key
+
+    def prepare_start(
+        self,
+        task: LiberoTask,
+        path: Path,
+        *,
+        object_name: str | None = None,
+        offset_xy: tuple[float, float] = (0.0, 0.0),
+    ) -> str:
+        """Save a validated seeded LIBERO start and return its state digest.
+
+        Args:
+            task: Base task and seed for the native reset.
+            path: Destination NPZ path.
+            object_name: Movable object to translate on the horizontal plane.
+            offset_xy: Translation in metres relative to the native placement.
+
+        Returns:
+            SHA-256 of the captured simulator state.
+        """
+        if (
+            path.suffix != ".npz"
+            or len(offset_xy) != 2
+            or not np.isfinite(offset_xy).all()
+        ):
+            raise ValueError("Expected an NPZ destination and a finite XY offset.")
+        if object_name is None and any(offset_xy):
+            raise ValueError("An XY offset requires a movable object name.")
+        self.select_task(task, generated=True)
+        return self.env.prepare_start(task, path, object_name, offset_xy)
 
     def _episode(
         self,
@@ -274,15 +394,31 @@ class LiberoRuntime:
         return Episode(task, success, steps, seed, chunks)
 
     def collect_group(
-        self, backend: SmolVLABackend, task: LiberoTask, group_size: int = 4
+        self,
+        backend: SmolVLABackend,
+        task: LiberoTask,
+        group_size: int = 4,
+        *,
+        prepared_start: Path | None = None,
     ) -> RolloutGroup:
-        """Collect on-policy episodes from one snapshot with different policy seeds."""
+        """Collect on-policy episodes from one snapshot with different policy seeds.
+
+        Args:
+            backend: Policy generating the actions and replay data.
+            task: Base task, reset seed, and first policy seed.
+            group_size: Number of independent rollouts.
+            prepared_start: Optional snapshot from `prepare_start` for this task.
+        """
         if group_size < 2:
             raise ValueError("A GRPO group requires at least two episodes.")
-        self.select_task(task)
-        initial = copy.deepcopy(
-            self.env.start_group(task.initial_state_index, task.reset_seed)
-        )
+        self.select_task(task, generated=prepared_start is not None)
+        if prepared_start is None:
+            observation = self.env.start_group(
+                task.initial_state_index, task.reset_seed
+            )
+        else:
+            observation = self.env.restore_start(task, prepared_start)
+        initial = copy.deepcopy(observation)
         episodes = []
         for index in range(group_size):
             observation = copy.deepcopy(self.env.reset(seed=task.reset_seed)[0])
