@@ -34,7 +34,10 @@ from smolvla_backend import (
 )
 from smolvla_backend.flow import log_density, sample, transition
 from smolvla_backend.libero import (
+    DRAWER_JOINT,
+    DrawerEdit,
     Episode,
+    PreparedModelMismatch,
     RolloutChunk,
     RolloutGroup,
     assert_same_scene,
@@ -346,6 +349,60 @@ def test_generated_start_requires_valid_offset_and_destination(tmp_path):
             runtime.prepare_start(task, tmp_path / "start.npz", offset_xy=(np.nan, 0.0))
         with pytest.raises(ValueError, match="requires a movable object"):
             runtime.prepare_start(task, tmp_path / "start.npz", offset_xy=(0.02, 0.0))
+
+
+@pytest.mark.parametrize("extension", [-0.01, float("nan"), float("inf"), True, "0.08"])
+def test_drawer_edit_rejects_malformed_extension(tmp_path, extension):
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        DrawerEdit(tmp_path / "drawer.npz", DRAWER_JOINT, extension)
+
+
+def test_drawer_edit_restricts_joint_and_base_task(tmp_path):
+    path = tmp_path / "child.npz"
+    with pytest.raises(ValueError, match=DRAWER_JOINT):
+        DrawerEdit(path, "wooden_cabinet_1_middle_level", 0.08)
+    with pytest.raises(ValueError, match="NPZ destination"):
+        DrawerEdit(path.with_suffix(".json"), DRAWER_JOINT, 0.08)
+    with LiberoRuntime() as runtime:
+        with pytest.raises(ValueError, match="Drawer edits require the base task"):
+            runtime.prepare_drawer_starts(LiberoTask("libero_object", 0), tmp_path / "native.npz",
+                                          (DrawerEdit(path, DRAWER_JOINT, 0.08),))
+
+
+def test_prepared_model_retries_from_a_fresh_simulator_in_preparation_order(monkeypatch, tmp_path):
+    class Simulator:
+        def __init__(self):
+            self.seeds = []
+
+        def reset(self, *, seed):
+            self.seeds.append(seed)
+
+        def restore_start(self, task, path):
+            if self.seeds != [31, 11]:
+                raise PreparedModelMismatch(path)
+            return {"seed": task.reset_seed}
+
+        def close(self):
+            pass
+
+    original = Simulator()
+    runtime = LiberoRuntime()
+    runtime.env = original
+
+    def select_task(task, *, generated):
+        assert generated
+        if runtime.env is None:
+            runtime.env = Simulator()
+
+    monkeypatch.setattr(runtime, "select_task", select_task)
+    task = LiberoTask("libero_10", 3, reset_seed=7)
+    path = tmp_path / "start.npz"
+    with pytest.raises(PreparedModelMismatch):
+        runtime.restore_start(task, path)
+    observation = runtime.restore_start(task, path, previous_reset_seeds=(31, 11))
+    assert runtime.env is not original
+    assert not original.seeds
+    assert observation == {"seed": 7}
 
 
 def test_processor_identity_changes_when_normalization_changes(tmp_path):
