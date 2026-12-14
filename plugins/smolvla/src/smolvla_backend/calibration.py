@@ -18,6 +18,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
+import random
 
 import numpy as np
 
@@ -81,6 +82,18 @@ def calibration_task(name: str, seed: int) -> LiberoTask:
 
 class CalibrationRuntime(DiscoveryRuntime):
     """Replay the eight base tasks and edit only the declared calibration dimension."""
+
+    def select_task(self, task: LiberoTask, *, generated: bool = False) -> None:
+        """Seed LIBERO's model construction before its first unseeded reset."""
+        numpy_state, python_state = np.random.get_state(), random.getstate()
+        try:
+            np.random.seed(task.reset_seed)
+            random.seed(task.reset_seed)
+            super().select_task(task, generated=generated)
+            self.env.embed_snapshot_model = True
+        finally:
+            np.random.set_state(numpy_state)
+            random.setstate(python_state)
 
     def _setup(self, task, path, name, target):
         self._restore_objects(task, path)
@@ -200,6 +213,7 @@ class CalibrationRuntime(DiscoveryRuntime):
         self.prepare_probe(task, Path(parent["path"]), name, target, parent["state_sha256"])
         proof, attempts = {}, []
         model = self.env.model_digest()
+        model_record = self.env.snapshot_model()
         for seed in seeds:
             snapshots, history = {}, deque(maxlen=10)
 
@@ -224,7 +238,7 @@ class CalibrationRuntime(DiscoveryRuntime):
                 path = folder / f"{parent['id']}-{setting}.npz"
                 state = sha256(arrays["snapshot"].tobytes()).hexdigest()
                 np.savez_compressed(path, suite=task.suite, task_id=task.task_id, reset_seed=task.reset_seed,
-                                    model_sha256=model, **arrays)
+                                    model_sha256=model, **model_record, **arrays)
                 self.prepare_probe(task, path, name, target, state)
                 if setting == "after" and self.goal_status() != [True, False]:
                     raise RuntimeError("The Long snapshot did not preserve its intermediate goal.")

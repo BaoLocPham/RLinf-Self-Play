@@ -226,6 +226,7 @@ def _grouped_env_class() -> type:
     class GroupedLiberoEnv(LiberoEnv):
         snapshot = None
         drawer_snapshot = False
+        embed_snapshot_model = False
 
         def reset(self, seed=None, **kwargs):
             if self.snapshot is None:
@@ -306,6 +307,34 @@ def _grouped_env_class() -> type:
         def model_digest(self):
             return hashlib.sha256(self._env.sim.model.get_xml().encode()).hexdigest()
 
+        def snapshot_model(self):
+            import mujoco
+
+            model = self._env.sim.model._model
+            buffer = np.empty(mujoco.mj_sizeModel(model), dtype=np.uint8)
+            mujoco.mj_saveModel(model, buffer=buffer)
+            return {"model_binary": buffer, "model_binary_sha256": hashlib.sha256(buffer).hexdigest()}
+
+        def restore_snapshot_model(self, path, data):
+            import mujoco
+            from robosuite.utils.binding_utils import MjSim
+
+            binary = data["model_binary"].tobytes()
+            if hashlib.sha256(binary).hexdigest() != data["model_binary_sha256"].item():
+                raise PreparedModelMismatch(f"Embedded simulator model changed in {path}.")
+            model = mujoco.MjModel.from_binary_path("snapshot.mjb", assets={"snapshot.mjb": binary})
+            base = self._env.env
+            base.close()
+            base.sim = MjSim(model)
+            base.sim.forward()
+            base.initialize_time(base.control_freq)
+            original = base.deterministic_reset
+            base.deterministic_reset = True
+            try:
+                base.reset()
+            finally:
+                base.deterministic_reset = original
+
         def prepare_start(self, task, path, object_name, offset_xy):
             self.snapshot = None
             self.drawer_snapshot = False
@@ -349,6 +378,8 @@ def _grouped_env_class() -> type:
                 raise InvalidGeneratedStart(
                     "Generated scene has nonfinite simulator state."
                 )
+            if self.embed_snapshot_model:
+                arrays.update(self.snapshot_model())
             self.reset(seed=task.reset_seed)
             if self._env.check_success():
                 raise InvalidGeneratedStart(
@@ -482,7 +513,9 @@ def _grouped_env_class() -> type:
                     raise ValueError(
                         f"Prepared start {path} does not match task and seed."
                     )
-                if data["model_sha256"].item() != self.model_digest():
+                if "model_binary" in data:
+                    self.restore_snapshot_model(path, data)
+                elif data["model_sha256"].item() != self.model_digest():
                     raise PreparedModelMismatch(
                         f"Prepared start {path} does not match the simulator model."
                     )
